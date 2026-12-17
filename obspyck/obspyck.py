@@ -61,7 +61,7 @@ from .util import (
     AXVLINEWIDTH, PROGRAMS, getArrivalForPick, POLARITY_2_FOCMEC, gk2lonlat,
     errorEllipsoid2CartesianErrors, readNLLocScatter, ONE_SIGMA, VERSION_INFO,
     MAG_MARKER, getPickForArrival, COMMANDLINE_OPTIONS, set_matplotlib_defaults,
-    check_keybinding_conflicts, wheel_angle)
+    check_keybinding_conflicts, wheel_angle, resolve_initial_location)
 from .event_helper import Catalog, Event, Origin, Pick, Arrival, \
     Magnitude, StationMagnitude, StationMagnitudeContribution, \
     FocalMechanism, ResourceIdentifier, ID_ROOT, readQuakeML, Amplitude, \
@@ -117,6 +117,12 @@ class ObsPyck(QtWidgets.QMainWindow):
             self.T1 = self.T0 + options.duration
         else:
             self.T1 = self.T0 + config.getfloat("base", "duration")
+
+        self._longitude = None
+        self._latitude = None
+        if options.location:
+            self._longitude, self._latitude = \
+                resolve_initial_location(options.location, config)
 
         # save username of current user
         try:
@@ -367,6 +373,10 @@ class ObsPyck(QtWidgets.QMainWindow):
         except:
             self.cleanup(skip_duplicate_check=True)
             raise
+
+        # sort by epidistance if initial location was given
+        if self._longitude is not None and self._latitude is not None:
+            self.on_qToolButton_sort_distance_clicked()
 
     def jane_http_request(self, method, *args, **kwargs):
         if not self.jane_session:
@@ -3025,14 +3035,21 @@ class ObsPyck(QtWidgets.QMainWindow):
         None if epicentral distance can not be computed (no origin, no
         station coordinates, ..).
         """
-        if not self.catalog or not self.catalog[0].origins:
-            err = 'Can not compute epicentral distance, no origin information.'
-            self.error(err)
-            return None
-        o = self.catalog[0].origins[0]
-        if not o.longitude or not o.latitude:
-            err = ('Can not compute epicentral distance, origin is missing '
-                   'latitude and/or longitude.')
+        if self.catalog and self.catalog[0].origins:
+            o = self.catalog[0].origins[0]
+            if not o.longitude or not o.latitude:
+                err = ('Can not compute epicentral distance, origin is '
+                       'missing latitude and/or longitude.')
+                self.error(err)
+                return None
+            longitude = o.longitude
+            latitude = o.latitude
+        elif self._longitude is not None and self._latitude is not None:
+            longitude = self._longitude
+            latitude = self._latitude
+        else:
+            err = ('Can not compute epicentral distance, no origin '
+                   'information and no initial location given.')
             self.error(err)
             return None
         tr = stream[0]
@@ -3044,7 +3061,7 @@ class ObsPyck(QtWidgets.QMainWindow):
                    'is missing latitude and/or longitude.').format(tr.id)
             self.error(err)
             return None
-        epi_dist, _, _ = gps2dist_azimuth(o.latitude, o.longitude,
+        epi_dist, _, _ = gps2dist_azimuth(latitude, longitude,
                                           sta_lat, sta_lon)
         return epi_dist / 1e3
 

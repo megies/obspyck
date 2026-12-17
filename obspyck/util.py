@@ -107,6 +107,14 @@ COMMANDLINE_OPTIONS = (
             'dest': "event", 'type': "str",
             'default': '',
             'help': "Filename (or path) of event file to load."}),
+        (("-l", "--location"), {
+            'type': "str", 'dest': "location", "default": None,
+            'help': "Location for initial distance sorting of stations. "
+            "If specified, can be used to sort stations at program startup "
+            "by distance, relative to given location. Location can be given "
+            "as a string containing longitude and latitude separated by a "
+            "comma (e.g. '12.2,48.1') or by specifying a key to be looked "
+            "up in the configuration file (section 'locations')."}),
         )
 PROGRAMS = {
         'nlloc': {'filenames': {'exe': "NLLoc", 'phases': "nlloc.obs",
@@ -1275,3 +1283,16 @@ def wheel_angle(ev):
     # https://bugreports.qt.io/browse/QTBUG-78550
     angle = ev.angleDelta().x()
     return angle
+
+
+def resolve_initial_location(location, config):
+    """
+    Resolve the '--location' command line option, returning a 2-tuple of
+    (longitude, latitude) or raising an exception if failing.
+    """
+    if ',' not in location:
+        location = config.get('locations', location)
+    lon, lat = location.split(',')
+    lon = float(lon)
+    lat = float(lat)
+    return lon, lat
