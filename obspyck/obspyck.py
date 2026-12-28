@@ -59,8 +59,10 @@ from .util import (
     MultiCursor, WIDGET_NAMES, coords2azbazinc, map_rotated_channel_code,
     ONSET_CHARS, POLARITY_CHARS, COMPONENT_COLORS, formatXTicklabels,
     AXVLINEWIDTH, PROGRAMS, getArrivalForPick, POLARITY_2_FOCMEC, gk2lonlat,
-    errorEllipsoid2CartesianErrors, readNLLocScatter, ONE_SIGMA, VERSION_INFO,
-    MAG_MARKER, getPickForArrival, COMMANDLINE_OPTIONS, set_matplotlib_defaults,
+    errorEllipsoid2CartesianErrors, readNLLocConfidenceEllipsoid,
+    readNLLocScatter, ONE_SIGMA, VERSION_INFO,
+    MAG_MARKER, getPickForArrival, getNLLocPick, COMMANDLINE_OPTIONS,
+    set_matplotlib_defaults,
     check_keybinding_conflicts, wheel_angle, resolve_initial_location)
 from .event_helper import Catalog, Event, Origin, Pick, Arrival, \
     Magnitude, StationMagnitude, StationMagnitudeContribution, \
@@ -2529,7 +2531,6 @@ class ObsPyck(QtWidgets.QMainWindow):
         len2 = float(line[30])
         len3 = float(line[32])
 
-        # XXX TODO save original nlloc error ellipse?!
         errX, errY, errZ = errorEllipsoid2CartesianErrors(azim1, dip1, len1,
                                                           azim2, dip2, len2,
                                                           len3)
@@ -2595,6 +2596,11 @@ class ObsPyck(QtWidgets.QMainWindow):
         try:
             line = lines.pop(0)
             while not line.startswith("PHASE ID"):
+                if line.startswith("QML_ConfidenceEllipsoid"):
+                    ellipsoid = readNLLocConfidenceEllipsoid(line)
+                    if ellipsoid is not None:
+                        ou.confidence_ellipsoid = ellipsoid
+                        ou.preferred_description = "confidence ellipsoid"
                 line = lines.pop(0)
         except:
             err = "Error: No correct synthetic phase info found in NLLoc " + \
@@ -2697,15 +2703,14 @@ class ObsPyck(QtWidgets.QMainWindow):
                 continue
             # get values from line
             station = line[0]
-            epidist = float(line[21])
-            azimuth = float(line[23])
-            ray_dip = float(line[24])
-            # if we do the location on traveltime-grids without angle-grids we
-            # do not get ray azimuth/incidence. but we can at least use the
-            # station to hypocenter azimuth which is very close (~2 deg) to the
-            # ray azimuth
-            if azimuth == 0.0 and ray_dip == 0.0:
-                azimuth = float(line[22])
+            # The optional PriorWt column precedes the '>' separator.
+            calculated = line[line.index(">") + 1:]
+            epidist = float(calculated[6])
+            azimuth = float(calculated[8])
+            ray_dip = float(calculated[9])
+            # Fall back to station azimuth when the ray angle is unreliable.
+            if int(calculated[10]) == 0 or (azimuth == 0.0 and ray_dip == 0.0):
+                azimuth = float(calculated[7])
                 ray_dip = np.nan
             if line[3] == "I":
                 onset = "impulsive"
@@ -2723,32 +2728,33 @@ class ObsPyck(QtWidgets.QMainWindow):
             # seems to happen when no travel time cube is present for a
             # provided station reading. show an error message and skip this
             # arrival.
-            if float(line[15]) == 0.0:
+            if float(calculated[0]) == 0.0:
                 msg = ("Predicted travel time for station '%s' is zero. "
                        "Most likely the travel time cube is missing for "
                        "this station! Skipping arrival for this station.")
                 self.error(msg % station)
                 continue
-            res = float(line[16])
-            weight = float(line[17])
+            res = float(calculated[1])
+            weight = float(calculated[2])
 
-            # assign synthetic phase info
-            pick = self.getPick(station=station, phase_hint=type)
+            pick = getNLLocPick(event.picks, line)
             if pick is None:
-                msg = "This should not happen! Location output was read and a corresponding pick is missing!"
-                raise NotImplementedError(msg)
+                self.error("No unique pick for %s %s %s. Skipping arrival."
+                           % (station, line[2], type))
+                continue
+            # Changing an ObsPyck pick assigns a new resource ID. Apply the
+            # metadata first so the arrival references the final ID.
+            if onset and not pick.onset:
+                pick.onset = onset
+            if polarity and not pick.polarity:
+                pick.polarity = polarity
             arrival = Arrival(origin=o, pick=pick)
-            # residual is defined as P-Psynth by NLLOC!
             arrival.distance = kilometer2degrees(epidist)
             arrival.phase = type
             arrival.time_residual = res
             arrival.azimuth = azimuth
             if not np.isnan(ray_dip):
                 arrival.takeoff_angle = ray_dip
-            if onset and not pick.onset:
-                pick.onset = onset
-            if polarity and not pick.polarity:
-                pick.polarity = polarity
             # we use weights 0,1,2,3 but NLLoc outputs floats...
             arrival.time_weight = weight
             o.quality.used_phase_count += 1
@@ -2760,8 +2766,9 @@ class ObsPyck(QtWidgets.QMainWindow):
                 self.error("Phase '%s' not recognized as P or S. " % type +
                            "Not incrementing P nor S phase count.")
             used_stations.add(station)
-        o.used_station_count = len(used_stations)
-        self.update_origin_azimuthal_gap()
+        oq.used_station_count = len(used_stations)
+        if len(used_stations) >= 2:
+            self.update_origin_azimuthal_gap()
 
         # read NLLOC scatter file
         data = readNLLocScatter(PROGRAMS['nlloc']['files']['scatter'],
@@ -3907,7 +3914,7 @@ class ObsPyck(QtWidgets.QMainWindow):
         for pick in self.catalog[0].picks:
             sta = pick.waveform_id.station_code.ljust(6)
             inst = "?".ljust(4)
-            comp = "?".ljust(4)
+            comp = (pick.waveform_id.channel_code or "?").ljust(4)
             onset = "?"
             phase = pick.phase_hint.ljust(6)
             pol = "?"
