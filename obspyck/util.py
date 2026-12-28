@@ -30,6 +30,7 @@ from matplotlib.widgets import MultiCursor as MplMultiCursor
 
 import obspy
 from obspy import Trace, Inventory
+from obspy.core.event import ConfidenceEllipsoid
 from obspy import UTCDateTime, read_inventory, read, Stream
 from obspy.clients.fdsn import Client as FDSNClient
 from obspy.clients.filesystem.sds import Client as SDSClient
@@ -953,6 +954,34 @@ def readNLLocScatter(scat_filename, textviewStdErrImproved):
     return data.T
 
 
+def readNLLocConfidenceEllipsoid(line):
+    """Read NonLinLoc's optional QML_ConfidenceEllipsoid record."""
+    fields = line.split()[1:]
+    values = dict(zip(fields[::2], fields[1::2]))
+    try:
+        major = float(values['semiMajorAxisLength'])
+        minor = float(values['semiMinorAxisLength'])
+        intermediate = float(values['semiIntermediateAxisLength'])
+        plunge = float(values['majorAxisPlunge'])
+        azimuth = float(values['majorAxisAzimuth'])
+        rotation = float(values['majorAxisRotation'])
+    except (KeyError, ValueError):
+        return None
+    # NLLoc writes -1 for unavailable ellipsoids. Never export a partial
+    # or non-finite ellipsoid in place of the existing horizontal errors.
+    if not (0 < minor <= intermediate <= major) or not np.isfinite(
+            [major, minor, intermediate, plunge, azimuth, rotation]).all():
+        return None
+    # The HYP record uses the same km lengths as STATISTICS Len1/2/3.
+    # QuakeML requires metres. The three angles are already in degrees.
+    return ConfidenceEllipsoid(
+        semi_major_axis_length=major * 1000,
+        semi_minor_axis_length=minor * 1000,
+        semi_intermediate_axis_length=intermediate * 1000,
+        major_axis_plunge=plunge, major_axis_azimuth=azimuth,
+        major_axis_rotation=rotation)
+
+
 def errorEllipsoid2CartesianErrors(azimuth1, dip1, len1, azimuth2, dip2, len2,
                                    len3):
     """
@@ -1076,6 +1105,44 @@ def getArrivalForPick(arrivals, pick):
     for a in arrivals:
         if a.pick_id == pick.resource_id:
             return a
+    return None
+
+
+def getNLLocPick(picks, fields):
+    """Match a PHASE observation without guessing between multiple picks."""
+    station, component, phase = fields[0], fields[2], fields[4]
+    matches = [p for p in picks if p.waveform_id is not None and
+               p.waveform_id.station_code == station and p.phase_hint == phase]
+    missing_channel = False
+    if component != '?':
+        # Some locators return only the component (e.g. Z instead of HHZ).
+        def compatible(pick):
+            channel = pick.waveform_id.channel_code or ''
+            return (channel == component or
+                    (len(component) == 1 and channel.endswith(component)))
+
+        known = [p for p in matches if compatible(p)]
+        if known:
+            matches = known
+        else:
+            # Fill an absent channel only for a complete, timed match.
+            missing_channel = True
+            matches = [p for p in matches if not p.waveform_id.channel_code
+                       and len(component) == 3 and '?' not in component]
+
+    if len(matches) > 1 or (matches and missing_channel):
+        # NLLoc does not preserve network and location. Use the observed
+        # time, allowing for rounding when writing the observation.
+        date, hm, seconds = fields[6:9]
+        time = UTCDateTime.strptime(date + hm, '%Y%m%d%H%M') + float(seconds)
+        decimals = min(4, len(seconds.partition('.')[2]))
+        tolerance = 0.5 * 10 ** -decimals
+        matches = [p for p in matches if p.time is not None and
+                   abs(p.time - time) <= tolerance]
+    if len(matches) == 1:
+        if missing_channel:
+            matches[0].waveform_id.channel_code = component
+        return matches[0]
     return None
 
 
